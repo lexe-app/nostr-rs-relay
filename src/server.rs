@@ -13,7 +13,6 @@ use crate::info::RelayInfo;
 use crate::nip05;
 use crate::notice::Notice;
 use crate::payment;
-use crate::payment::InvoiceInfo;
 use crate::payment::PaymentMessage;
 use crate::repo::NostrRepo;
 use crate::server::Error::CommandUnknownError;
@@ -23,20 +22,15 @@ use futures::SinkExt;
 use futures::StreamExt;
 use governor::{Jitter, Quota, RateLimiter};
 use http::header::HeaderMap;
-use hyper::body::to_bytes;
 use hyper::header::ACCEPT;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::upgrade::Upgraded;
 use hyper::{
     header, server::conn::AddrStream, upgrade, Body, Request, Response, Server, StatusCode,
 };
-use nostr::key::FromPkStr;
-use nostr::key::Keys;
 use prometheus::IntCounterVec;
 use prometheus::IntGauge;
-use prometheus::{Encoder, Histogram, HistogramOpts, IntCounter, Opts, Registry, TextEncoder};
-use qrcode::render::svg;
-use qrcode::QrCode;
+use prometheus::{Histogram, HistogramOpts, IntCounter, Opts, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -63,104 +57,132 @@ use tungstenite::handshake;
 use tungstenite::protocol::Message;
 use tungstenite::protocol::WebSocketConfig;
 
-/// Handle arbitrary HTTP requests, including for `WebSocket` upgrades.
-#[allow(clippy::too_many_arguments)]
-async fn handle_web_request(
-    mut request: Request<Body>,
+#[derive(Clone)]
+struct ServerState {
     repo: Arc<dyn NostrRepo>,
     settings: Settings,
-    remote_addr: SocketAddr,
     broadcast: Sender<Event>,
-    event_tx: tokio::sync::mpsc::Sender<SubmittedEvent>,
-    payment_tx: tokio::sync::broadcast::Sender<PaymentMessage>,
-    shutdown: Receiver<()>,
+    event_tx: mpsc::Sender<SubmittedEvent>,
     favicon: Option<Vec<u8>>,
+    #[allow(dead_code)]
     registry: Registry,
     metrics: NostrMetrics,
+}
+
+struct WsConfig {
+    max_send_queue: usize,
+    should_auth: bool,
+}
+
+async fn handle_websocket_upgrade(
+    mut request: Request<Body>,
+    remote_addr: SocketAddr,
+    state: ServerState,
+    shutdown: Receiver<()>,
+    ws_config: WsConfig,
+) -> Result<Response<Body>, Infallible> {
+    trace!("websocket with upgrade request");
+    let response = match handshake::server::create_response_with_body(&request, Body::empty) {
+        Ok(response) => {
+            tokio::spawn(async move {
+                match upgrade::on(&mut request).await {
+                    Ok(upgraded) => {
+                        let config = WebSocketConfig {
+                            max_send_queue: Some(ws_config.max_send_queue),
+                            max_message_size: state.settings.limits.max_ws_message_bytes,
+                            max_frame_size: state.settings.limits.max_ws_frame_bytes,
+                            ..Default::default()
+                        };
+                        let ws_stream = WebSocketStream::from_raw_socket(
+                            upgraded,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            Some(config),
+                        )
+                        .await;
+                        let origin = get_header_string("origin", request.headers());
+                        let user_agent = get_header_string("user-agent", request.headers());
+                        let header_ip = state
+                            .settings
+                            .network
+                            .remote_ip_header
+                            .as_ref()
+                            .and_then(|x| get_header_string(x, request.headers()));
+                        let remote_ip = header_ip.unwrap_or_else(|| remote_addr.ip().to_string());
+                        let client_info = ClientInfo {
+                            remote_ip,
+                            user_agent,
+                            origin,
+                        };
+                        tokio::spawn(nostr_server(
+                            state.repo,
+                            client_info,
+                            state.settings,
+                            ws_stream,
+                            state.broadcast,
+                            state.event_tx,
+                            shutdown,
+                            ws_config.should_auth,
+                            state.metrics,
+                        ));
+                    }
+                    Err(e) => println!(
+                        "error when trying to upgrade connection \
+                         from address {remote_addr} to websocket connection. \
+                         Error is: {e}",
+                    ),
+                }
+            });
+            response
+        }
+        Err(error) => {
+            warn!("websocket response failed");
+            let mut res = Response::new(Body::from(format!("Failed to create websocket: {error}")));
+            *res.status_mut() = StatusCode::BAD_REQUEST;
+            return Ok(res);
+        }
+    };
+    Ok(response)
+}
+
+/// Handle arbitrary HTTP requests, including for `WebSocket` upgrades.
+async fn handle_web_request(
+    request: Request<Body>,
+    remote_addr: SocketAddr,
+    state: ServerState,
+    shutdown: Receiver<()>,
 ) -> Result<Response<Body>, Infallible> {
     match (
         request.uri().path(),
         request.headers().contains_key(header::UPGRADE),
     ) {
-        // Request for / as websocket
+        // Request for / as websocket, no auth, but we limin the queue size and
+        // how subscriptions are handled.
         ("/", true) => {
-            trace!("websocket with upgrade request");
-            //assume request is a handshake, so create the handshake response
-            let response = match handshake::server::create_response_with_body(&request, || {
-                Body::empty()
-            }) {
-                Ok(response) => {
-                    //in case the handshake response creation succeeds,
-                    //spawn a task to handle the websocket connection
-                    tokio::spawn(async move {
-                        //using the hyper feature of upgrading a connection
-                        match upgrade::on(&mut request).await {
-                            //if successfully upgraded
-                            Ok(upgraded) => {
-                                // set WebSocket configuration options
-                                let config = WebSocketConfig {
-                                    max_send_queue: Some(1024),
-                                    max_message_size: settings.limits.max_ws_message_bytes,
-                                    max_frame_size: settings.limits.max_ws_frame_bytes,
-                                    ..Default::default()
-                                };
-                                //create a websocket stream from the upgraded object
-                                let ws_stream = WebSocketStream::from_raw_socket(
-                                    //pass the upgraded object
-                                    //as the base layer stream of the Websocket
-                                    upgraded,
-                                    tokio_tungstenite::tungstenite::protocol::Role::Server,
-                                    Some(config),
-                                )
-                                .await;
-                                let origin = get_header_string("origin", request.headers());
-                                let user_agent = get_header_string("user-agent", request.headers());
-                                // determine the remote IP from headers if the exist
-                                let header_ip = settings
-                                    .network
-                                    .remote_ip_header
-                                    .as_ref()
-                                    .and_then(|x| get_header_string(x, request.headers()));
-                                // use the socket addr as a backup
-                                let remote_ip =
-                                    header_ip.unwrap_or_else(|| remote_addr.ip().to_string());
-                                let client_info = ClientInfo {
-                                    remote_ip,
-                                    user_agent,
-                                    origin,
-                                };
-                                // spawn a nostr server with our websocket
-                                tokio::spawn(nostr_server(
-                                    repo,
-                                    client_info,
-                                    settings,
-                                    ws_stream,
-                                    broadcast,
-                                    event_tx,
-                                    shutdown,
-                                    metrics,
-                                ));
-                            }
-                            // todo: trace, don't print...
-                            Err(e) => println!(
-                                "error when trying to upgrade connection \
-                                 from address {remote_addr} to websocket connection. \
-                                 Error is: {e}",
-                            ),
-                        }
-                    });
-                    //return the response to the handshake request
-                    response
-                }
-                Err(error) => {
-                    warn!("websocket response failed");
-                    let mut res =
-                        Response::new(Body::from(format!("Failed to create websocket: {error}")));
-                    *res.status_mut() = StatusCode::BAD_REQUEST;
-                    return Ok(res);
-                }
-            };
-            Ok::<_, Infallible>(response)
+            handle_websocket_upgrade(
+                request,
+                remote_addr,
+                state,
+                shutdown,
+                WsConfig {
+                    max_send_queue: 64,
+                    should_auth: false,
+                },
+            )
+            .await
+        }
+        // Request for /lexe as websocket with auth.
+        ("/lexe", true) => {
+            handle_websocket_upgrade(
+                request,
+                remote_addr,
+                state,
+                shutdown,
+                WsConfig {
+                    max_send_queue: 2048,
+                    should_auth: true,
+                },
+            )
+            .await
         }
         // Request for Relay info
         ("/", false) => {
@@ -173,7 +195,7 @@ async fn handle_web_request(
                     if mt_str.contains("application/nostr+json") {
                         // build a relay info response
                         debug!("Responding to server info request");
-                        let rinfo = RelayInfo::from(settings);
+                        let rinfo = RelayInfo::from(state.settings);
                         let b = Body::from(serde_json::to_string_pretty(&rinfo).unwrap());
                         return Ok(Response::builder()
                             .status(200)
@@ -185,16 +207,7 @@ async fn handle_web_request(
                 }
             }
 
-            // Redirect users to join page when pay to relay enabled
-            if settings.pay_to_relay.enabled {
-                return Ok(Response::builder()
-                    .status(StatusCode::TEMPORARY_REDIRECT)
-                    .header("location", "/join")
-                    .body(Body::empty())
-                    .unwrap());
-            }
-
-            if let Some(relay_file_path) = settings.info.relay_page {
+            if let Some(relay_file_path) = state.settings.info.relay_page {
                 match file_bytes(&relay_file_path) {
                     Ok(file_content) => {
                         return Ok(Response::builder()
@@ -215,20 +228,21 @@ async fn handle_web_request(
                 .body(Body::from("Please use a Nostr client to connect."))
                 .unwrap())
         }
-        ("/metrics", false) => {
-            let mut buffer = vec![];
-            let encoder = TextEncoder::new();
-            let metric_families = registry.gather();
-            encoder.encode(&metric_families, &mut buffer).unwrap();
-
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "text/plain")
-                .body(Body::from(buffer))
-                .unwrap())
-        }
+        // TODO(maurice): We are not using prometheus. Maybe we should?
+        // ("/metrics", false) => {
+        //     let mut buffer = vec![];
+        //     let encoder = TextEncoder::new();
+        //     let metric_families = registry.gather();
+        //     encoder.encode(&metric_families, &mut buffer).unwrap();
+        //
+        //     Ok(Response::builder()
+        //         .status(StatusCode::OK)
+        //         .header("Content-Type", "text/plain")
+        //         .body(Body::from(buffer))
+        //         .unwrap())
+        // }
         ("/favicon.ico", false) => {
-            if let Some(favicon_bytes) = favicon {
+            if let Some(favicon_bytes) = state.favicon {
                 info!("returning favicon");
                 Ok(Response::builder()
                     .status(StatusCode::OK)
@@ -244,398 +258,6 @@ async fn handle_web_request(
                     .unwrap())
             }
         }
-        // LN bits callback endpoint for paid invoices
-        ("/lnbits", false) => {
-            let callback: payment::lnbits::LNBitsCallback =
-                serde_json::from_slice(&to_bytes(request.into_body()).await.unwrap()).unwrap();
-            debug!("LNBits callback: {callback:?}");
-
-            if let Err(e) = payment_tx.send(PaymentMessage::InvoicePaid(callback.payment_hash)) {
-                warn!("Could not send invoice update: {}", e);
-                return Ok(Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from("Error processing callback"))
-                    .unwrap());
-            }
-
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from("ok"))
-                .unwrap())
-        }
-        // Endpoint for relays terms
-        ("/terms", false) => Ok(Response::builder()
-            .status(200)
-            .header("Content-Type", "text/plain")
-            .body(Body::from(settings.pay_to_relay.terms_message))
-            .unwrap()),
-        // Endpoint to allow users to sign up
-        ("/join", false) => {
-            // Stops sign ups if disabled
-            if !settings.pay_to_relay.sign_ups {
-                return Ok(Response::builder()
-                    .status(401)
-                    .header("Content-Type", "text/plain")
-                    .body(Body::from("Sorry, joining is not allowed at the moment"))
-                    .unwrap());
-            }
-
-            let html = r#"
-<!doctype HTML>
-<head>
-  <meta charset="UTF-8">
-  <style>
-    body {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      text-align: center;
-      font-family: Arial, sans-serif;
-      background-color: #6320a7;
-      color: white;
-    }
-
-    .container {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      height: 400px;
-    }
-
-    a {
-      color: pink;
-    }
-
-    input[type="text"] {
-        width: 100%;
-        max-width: 500px;
-        box-sizing: border-box;
-        overflow-x: auto;
-        white-space: nowrap;
-    }
-  </style>
-</head>
-<body>
-  <div style="width:75%;">
-    <h1>Enter your pubkey</h1>
-    <form action="/invoice" onsubmit="return checkForm(this);">
-      <input type="text" name="pubkey" id="pubkey-input"><br><br>
-      <input type="checkbox" id="terms" required>
-      <label for="terms">I agree to the <a href="/terms">terms and conditions</a></label><br><br>
-      <button type="submit">Submit</button>
-    </form>
-    <button id="get-public-key-btn">Get Public Key</button>
-  </div>
-  <script>
-    function checkForm(form) {
-      if (!form.terms.checked) {
-        alert("Please agree to the terms and conditions");
-        return false;
-      }
-      return true;
-    }
-
-    const pubkeyInput = document.getElementById('pubkey-input');
-      const getPublicKeyBtn = document.getElementById('get-public-key-btn');
-      getPublicKeyBtn.addEventListener('click', async function() {
-        try {
-          const publicKey = await window.nostr.getPublicKey();
-          pubkeyInput.value = publicKey;
-        } catch (error) {
-          console.error(error);
-        }
-      });
-  </script>
-</body>
-</html>
-            "#;
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from(html))
-                .unwrap())
-        }
-        // Endpoint to display invoice
-        ("/invoice", false) => {
-            // Stops sign ups if disabled
-            if !settings.pay_to_relay.sign_ups {
-                return Ok(Response::builder()
-                    .status(401)
-                    .header("Content-Type", "text/plain")
-                    .body(Body::from("Sorry, joining is not allowed at the moment"))
-                    .unwrap());
-            }
-
-            // Get query pubkey from query string
-            let pubkey = get_pubkey(request);
-
-            // Redirect back to join page if no pub key is found in query string
-            if pubkey.is_none() {
-                return Ok(Response::builder()
-                    .status(404)
-                    .header("location", "/join")
-                    .body(Body::empty())
-                    .unwrap());
-            }
-
-            // Checks key is valid
-            let pubkey = pubkey.unwrap();
-            let key = Keys::from_pk_str(&pubkey);
-            if key.is_err() {
-                return Ok(Response::builder()
-                    .status(401)
-                    .header("Content-Type", "text/plain")
-                    .body(Body::from("Looks like your key is invalid"))
-                    .unwrap());
-            }
-
-            // Checks if user is already admitted
-            let payment_message;
-            if let Ok((admission_status, _)) = repo.get_account_balance(&key.unwrap()).await {
-                if admission_status {
-                    return Ok(Response::builder()
-                        .status(StatusCode::OK)
-                        .body(Body::from("Already admitted"))
-                        .unwrap());
-                } else {
-                    payment_message = PaymentMessage::CheckAccount(pubkey.clone());
-                }
-            } else {
-                payment_message = PaymentMessage::NewAccount(pubkey.clone());
-            }
-
-            // Send message on payment channel requesting invoice
-            if payment_tx.send(payment_message).is_err() {
-                warn!("Could not send payment tx");
-                return Ok(Response::builder()
-                    .status(501)
-                    .header("Content-Type", "text/plain")
-                    .body(Body::from("Sorry, something went wrong"))
-                    .unwrap());
-            }
-
-            // wait for message with invoice back that matched the pub key
-            let mut invoice_info: Option<InvoiceInfo> = None;
-            while let Ok(msg) = payment_tx.subscribe().recv().await {
-                match msg {
-                    PaymentMessage::Invoice(m_pubkey, m_invoice_info) => {
-                        if m_pubkey == pubkey.clone() {
-                            invoice_info = Some(m_invoice_info);
-                            break;
-                        }
-                    }
-                    PaymentMessage::AccountAdmitted(m_pubkey) => {
-                        if m_pubkey == pubkey.clone() {
-                            return Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Body::from("Already admitted"))
-                                .unwrap());
-                        }
-                    }
-                    _ => (),
-                }
-            }
-
-            // Return early if cant get invoice
-            if invoice_info.is_none() {
-                return Ok(Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from("Sorry, could not get invoice"))
-                    .unwrap());
-            }
-
-            // Since invoice is checked to be not none, unwrap
-            let invoice_info = invoice_info.unwrap();
-
-            let qr_code: String;
-            if let Ok(code) = QrCode::new(invoice_info.bolt11.as_bytes()) {
-                qr_code = code
-                    .render()
-                    .min_dimensions(200, 200)
-                    .dark_color(svg::Color("#800000"))
-                    .light_color(svg::Color("#ffff80"))
-                    .build();
-            } else {
-                qr_code = "Could not render image".to_string();
-            }
-
-            let html_result = format!(
-                r#"
-<!DOCTYPE html>
-<html>
-  <head>
-  <meta charset="UTF-8">
-    <style>
-      body {{
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        font-family: Arial, sans-serif;
-        background-color:  #6320a7 ;
-        color: white;
-      }}
-      #copy-button {{
-        background-color: #bb5f0d ;
-        color: white;
-        padding: 10px 20px;
-        border-radius: 5px;
-        border: none;
-        cursor: pointer;
-      }}
-      #copy-button:hover {{
-        background-color: #8f29f4;
-      }}
-    .container {{
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        height: 400px;
-    }}
-    a {{
-        color: pink;
-    }}
-    </style>
-  </head>
-  <body>
-    <div style="width:75%;">
-      <h3>
-        To use this relay, an admission fee of {} sats is required. By paying the fee, you agree to the <a href='terms'>terms</a>.
-      </h3>
-    </div>
-    <div>
-        <div style="max-height: 300px;">
-            {}
-        </div>
-    </div>
-    <div>
-    <div style="width: 75%;">
-        <p style="overflow-wrap: break-word; width: 500px;">{}</p>
-        <button id="copy-button">Copy</button>
-    </div>
-    <div>
-        <p> This page will not refresh </p>
-        <p> Verify admission <a href=/account?pubkey={}>here</a> once you have paid</p>
-    </div>
-    </div>
-  </body>
-</html>
-
-
-<script>
-  const copyButton = document.getElementById("copy-button");
-  if (navigator.clipboard) {{
-    copyButton.addEventListener("click", function() {{
-      const textToCopy = "{}";
-      navigator.clipboard.writeText(textToCopy).then(function() {{
-        console.log("Text copied to clipboard");
-      }}, function(err) {{
-        console.error("Could not copy text: ", err);
-      }});
-    }});
-  }} else {{
-    copyButton.style.display = "none";
-    console.warn("Clipboard API is not supported in this browser");
-  }}
-</script>
-"#,
-                settings.pay_to_relay.admission_cost,
-                qr_code,
-                invoice_info.bolt11,
-                pubkey,
-                invoice_info.bolt11
-            );
-
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from(html_result))
-                .unwrap())
-        }
-        ("/account", false) => {
-            // Stops sign ups if disabled
-            if !settings.pay_to_relay.enabled {
-                return Ok(Response::builder()
-                    .status(401)
-                    .header("Content-Type", "text/plain")
-                    .body(Body::from("This relay is not paid"))
-                    .unwrap());
-            }
-
-            // Gets the pubkey from query string
-            let pubkey = get_pubkey(request);
-
-            // Redirect back to join page if no pub key is found in query string
-            if pubkey.is_none() {
-                return Ok(Response::builder()
-                    .status(404)
-                    .header("location", "/join")
-                    .body(Body::empty())
-                    .unwrap());
-            }
-
-            // Checks key is valid
-            let pubkey = pubkey.unwrap();
-            let key = Keys::from_pk_str(&pubkey);
-            if key.is_err() {
-                return Ok(Response::builder()
-                    .status(401)
-                    .header("Content-Type", "text/plain")
-                    .body(Body::from("Looks like your key is invalid"))
-                    .unwrap());
-            }
-
-            // Account is checked async so user will have to refresh the page a couple times after
-            // they have paid.
-            if let Err(e) = payment_tx.send(PaymentMessage::CheckAccount(pubkey.clone())) {
-                warn!("Could not check account: {}", e);
-            }
-            // Checks if user is already admitted
-            let text =
-                if let Ok((admission_status, _)) = repo.get_account_balance(&key.unwrap()).await {
-                    if admission_status {
-                        r#"<span style="color: green;">is</span>"#
-                    } else {
-                        r#"<span style="color: red;">is not</span>"#
-                    }
-                } else {
-                    "Could not get admission status"
-                };
-
-            let html_result = format!(
-                r#"
-            <!DOCTYPE html>
-<html>
-  <head>
-    <meta charset="UTF-8">
-    <style>
-      body {{
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        font-family: Arial, sans-serif;
-        background-color: #6320a7;
-        color: white;
-        height: 100vh;
-      }}
-    </style>
-  </head>
-  <body>
-    <div>
-      <h5>{} {} admitted</h5>
-    </div>
-  </body>
-</html>
-
-
-            "#,
-                pubkey, text
-            );
-
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(Body::from(html_result))
-                .unwrap())
-        }
         // later balance
         (_, _) => {
             // handle any other url
@@ -648,6 +270,7 @@ async fn handle_web_request(
 }
 
 // Get pubkey from request query string
+#[allow(dead_code)]
 fn get_pubkey(request: Request<Body>) -> Option<String> {
     let query = request.uri().query().unwrap_or("").to_string();
 
@@ -964,33 +587,23 @@ pub fn start_server(settings: &Settings, shutdown_rx: MpscReceiver<()>) -> Resul
 
         // A `Service` is needed for every connection, so this
         // creates one from our `handle_request` function.
+        let state = ServerState {
+            repo: repo.clone(),
+            settings: settings.clone(),
+            broadcast: bcast_tx.clone(),
+            event_tx: event_tx.clone(),
+            favicon: favicon.clone(),
+            registry: registry.clone(),
+            metrics: metrics.clone(),
+        };
         let make_svc = make_service_fn(|conn: &AddrStream| {
-            let repo = repo.clone();
             let remote_addr = conn.remote_addr();
-            let bcast = bcast_tx.clone();
-            let event = event_tx.clone();
-            let payment_tx = payment_tx.clone();
             let stop = invoke_shutdown.clone();
-            let settings = settings.clone();
-            let favicon = favicon.clone();
-            let registry = registry.clone();
-            let metrics = metrics.clone();
+            let state = state.clone();
             async move {
                 // service_fn converts our function into a `Service`
                 Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
-                    handle_web_request(
-                        request,
-                        repo.clone(),
-                        settings.clone(),
-                        remote_addr,
-                        bcast.clone(),
-                        event.clone(),
-                        payment_tx.clone(),
-                        stop.subscribe(),
-                        favicon.clone(),
-                        registry.clone(),
-                        metrics.clone(),
-                    )
+                    handle_web_request(request, remote_addr, state.clone(), stop.subscribe())
                 }))
             }
         });
@@ -1096,6 +709,7 @@ async fn nostr_server(
     broadcast: Sender<Event>,
     event_tx: mpsc::Sender<SubmittedEvent>,
     mut shutdown: Receiver<()>,
+    should_auth: bool,
     metrics: NostrMetrics,
 ) {
     // the time this websocket nostr server started
@@ -1160,7 +774,7 @@ async fn nostr_server(
     // Measure connections
     metrics.connections.inc();
 
-    if settings.authorization.nip42_auth {
+    if settings.authorization.nip42_auth && should_auth {
         conn.generate_auth_challenge();
         if let Some(challenge) = conn.auth_challenge() {
             ws_stream
@@ -1293,6 +907,28 @@ async fn nostr_server(
                                 metrics.cmd_event.inc();
                                 let id_prefix:String = e.id.chars().take(8).collect();
                                 debug!("successfully parsed/validated event: {:?} (cid: {}, kind: {})", id_prefix, cid, e.kind);
+
+                                if should_auth {
+                                    match conn.auth_pubkey() {
+                                        Some(auth_pubkey) => {
+                                            if let Some(ref lexe_pubkeys) = settings.authorization.lexe_pubkeys {
+                                                if !lexe_pubkeys.contains(auth_pubkey) {
+                                                    info!("authenticated pubkey not in lexe_pubkeys allowlist (cid: {}, event: {:?})", cid, id_prefix);
+                                                    let notice = Notice::restricted(e.id.clone(), "authenticated pubkey not authorized for this endpoint");
+                                                    ws_stream.send(make_notice_message(&notice)).await.ok();
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            info!("event requires authentication (cid: {}, event: {:?})", cid, id_prefix);
+                                            let notice = Notice::auth_required(e.id.clone(), "this endpoint requires NIP-42 authentication");
+                                            ws_stream.send(make_notice_message(&notice)).await.ok();
+                                            continue;
+                                        }
+                                    }
+                                }
+
                                 // check if event is expired
                                 if e.is_expired() {
                                     let notice = Notice::invalid(e.id, "The event has already expired");
@@ -1300,16 +936,25 @@ async fn nostr_server(
                                     // check if the event is too far in the future.
                                 } else if e.is_valid_timestamp(settings.options.reject_future_seconds) {
                                     // Write this to the database.
-                                    let auth_pubkey = conn.auth_pubkey().and_then(|pubkey| hex::decode(pubkey).ok());
-                                    let submit_event = SubmittedEvent {
-                                        event: e.clone(),
-                                        notice_tx: notice_tx.clone(),
-                                        source_ip: conn.ip().to_string(),
-                                        origin: client_info.origin.clone(),
-                                        user_agent: client_info.user_agent.clone(),
-                                        auth_pubkey };
-                                    event_tx.send(submit_event).await.ok();
+                                    if e.is_valid_kind() {
+                                        let auth_pubkey = conn.auth_pubkey().and_then(|pubkey| hex::decode(pubkey).ok());
+                                        let submit_event = SubmittedEvent {
+                                            event: e.clone(),
+                                            notice_tx: notice_tx.clone(),
+                                            source_ip: conn.ip().to_string(),
+                                            origin: client_info.origin.clone(),
+                                            user_agent: client_info.user_agent.clone(),
+                                            auth_pubkey };
+                                        event_tx.send(submit_event).await.ok();
+                                    } else {
+                                        info!("client: {} sent an invalid kind event", cid);
+                                        let msg = "The event kind is not supported by this relay.".to_string();
+                                        let notice = Notice::invalid(e.id, &msg);
+                                        ws_stream.send(make_notice_message(&notice)).await.ok();
+
+                                    }
                                     client_published_event_count += 1;
+
                                 } else {
                                     info!("client: {} sent a far future-dated event", cid);
                                     if let Some(fut_sec) = settings.options.reject_future_seconds {
@@ -1321,7 +966,7 @@ async fn nostr_server(
                             },
                             Ok(WrappedAuth(event)) => {
                                 metrics.cmd_auth.inc();
-                                if settings.authorization.nip42_auth {
+                                if settings.authorization.nip42_auth  && should_auth {
                                     let id_prefix:String = event.id.chars().take(8).collect();
                                     debug!("successfully parsed auth: {:?} (cid: {})", id_prefix, cid);
                                     match &settings.info.relay_url {
@@ -1336,6 +981,7 @@ async fn nostr_server(
                                                         None => "<unspecified>".to_string(),
                                                     };
                                                     info!("client is authenticated: (cid: {}, pubkey: {:?})", cid, pubkey);
+                                                    ws_stream.send(make_notice_message(&Notice::saved(event.id.clone()))).await.ok();
                                                 },
                                                 Err(e) => {
                                                     info!("authentication error: {} (cid: {})", e, cid);
@@ -1377,6 +1023,37 @@ async fn nostr_server(
                                 ws_stream.send(Message::Text(format!("[\"EOSE\",\"{}\"]", s.id))).await.ok();
                                 continue
                             }
+
+                            if should_auth {
+                                match conn.auth_pubkey() {
+                                    Some(auth_pubkey) => {
+                                        // Check if authenticated pubkey is in lexe_pubkeys allowlist
+                                        if let Some(ref lexe_pubkeys) = settings.authorization.lexe_pubkeys {
+                                            if !lexe_pubkeys.contains(auth_pubkey) {
+                                                info!("authenticated pubkey not in lexe_pubkeys allowlist (cid: {}, sub: {:?})", cid, s.id);
+                                                // TODO(maurice): Maybe create a generalziation for
+                                                // this kind of error messages.
+                                                ws_stream.send(Message::Text(format!("[\"CLOSED\",\"{}\",\"auth-required: authenticated pubkey not authorized for this endpoint\"]", s.id))).await.ok();
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        info!("subscription requires authentication (cid: {}, sub: {:?})", cid, s.id);
+                                        ws_stream.send(Message::Text(format!("[\"CLOSED\",\"{}\",\"auth-required: this endpoint requires NIP-42 authentication\"]", s.id))).await.ok();
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // If the subscription wasn't targeted (e or p tag), ignore it. We
+                            // allow it only on authenticated connections.
+                            if !should_auth && !s.is_targeted() {
+                                info!("subscription was not targeted, ignoring (cid: {}, sub: {:?})", cid, s.id);
+                                ws_stream.send(Message::Text(format!("[\"EOSE\",\"{}\"]", s.id))).await.ok();
+                                continue
+                            }
+
                             let (abandon_query_tx, abandon_query_rx) = oneshot::channel::<()>();
                             match conn.subscribe(s.clone()) {
                                 Ok(()) => {

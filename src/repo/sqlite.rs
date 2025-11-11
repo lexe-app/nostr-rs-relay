@@ -376,7 +376,7 @@ impl NostrRepo for SqliteRepo {
             let slow_cutoff = Duration::from_millis(250);
             let mut filter_count = 0;
             // remove duplicates from the filter list.
-            if let Ok(mut conn) = self.read_pool.get() {
+            if let Ok(conn) = self.read_pool.get() {
                 {
                     let pool_state = self.read_pool.state();
                     metrics
@@ -397,8 +397,6 @@ impl NostrRepo for SqliteRepo {
                     let mut slow_first_event;
                     let mut last_successful_send = Instant::now();
                     // execute the query.
-                    // make the actual SQL query (with parameters inserted) available
-                    conn.trace(Some(|x| trace!("SQL trace: {:?}", x)));
                     let mut stmt = conn.prepare_cached(&q)?;
                     let mut event_rows = stmt.query(rusqlite::params_from_iter(p))?;
 
@@ -425,7 +423,7 @@ impl NostrRepo for SqliteRepo {
                             first_result = false;
                         }
                         // check if a checkpoint is trying to run, and abort
-                        if row_count % 100 == 0 {
+                        if row_count.is_multiple_of(100) {
                             {
                                 if self.checkpoint_in_progress.try_lock().is_err() {
                                     // lock was held, abort this query
@@ -443,7 +441,7 @@ impl NostrRepo for SqliteRepo {
                         }
 
                         // check if this is still active; every 100 rows
-                        if row_count % 100 == 0 && abandon_query_rx.try_recv().is_ok() {
+                        if row_count.is_multiple_of(100) && abandon_query_rx.try_recv().is_ok() {
                             debug!(
                                 "query cancelled by client (cid: {}, sub: {:?})",
                                 client_id, sub.id
@@ -921,6 +919,50 @@ LIMIT 1;
             memo: description,
             confirmed_at: None,
         }))
+    }
+
+    async fn reset_database(&self) -> Result<()> {
+        let mut conn = self.write_pool.get()?;
+
+        tokio::task::spawn_blocking(move || {
+            info!("Resetting database - clearing all data from tables");
+            let tx = conn.transaction()?;
+
+            // Delete all data from tables in order (respecting foreign keys)
+            tx.execute("DELETE FROM tag", [])?;
+            tx.execute("DELETE FROM event", [])?;
+            tx.execute("DELETE FROM user_verification", [])?;
+            tx.execute("DELETE FROM invoice", [])?;
+            tx.execute("DELETE FROM account", [])?;
+
+            tx.commit()?;
+            info!("Database reset complete");
+            Ok::<(), crate::error::Error>(())
+        })
+        .await?
+    }
+
+    async fn seed_database(&self, seed_config: &crate::config::SeedData) -> Result<()> {
+        use crate::seed_data::create_nip47_info_event;
+
+        info!("Seeding database with NIP-47 info event");
+        let event = create_nip47_info_event(seed_config)?;
+
+        // Use the existing write_event method to persist the seed event
+        let rows_added = self.write_event(&event).await?;
+
+        if rows_added > 0 {
+            info!(
+                "Seed event inserted successfully (kind: {}, id: {}, pubkey: {})",
+                event.kind,
+                &event.id[..8],
+                &event.pubkey[..8]
+            );
+        } else {
+            warn!("Seed event was not inserted (may be duplicate)");
+        }
+
+        Ok(())
     }
 }
 

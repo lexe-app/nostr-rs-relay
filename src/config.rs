@@ -84,6 +84,7 @@ pub struct Authorization {
     pub pubkey_whitelist: Option<Vec<String>>, // If present, only allow these pubkeys to publish events
     pub nip42_auth: bool,                      // if true enables NIP-42 authentication
     pub nip42_dms: bool, // if true send DMs only to their authenticated recipients
+    pub lexe_pubkeys: Option<Vec<String>>, // If present, only these pubkeys can use /lexe endpoint
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +179,22 @@ pub struct Logging {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeedData {
+    /// Event ID (32-byte hex)
+    pub id: String,
+    /// Public key of wallet service (32-byte hex)
+    pub pubkey: String,
+    /// Event creation timestamp (unix seconds)
+    pub created_at: u64,
+    /// Event signature (64-byte hex schnorr signature)
+    pub sig: String,
+    /// List of supported commands (space-separated in event content)
+    pub commands: Vec<String>,
+    /// List of supported encryption methods (space-separated in tags)
+    pub encryption_methods: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct Settings {
     pub info: Info,
@@ -192,6 +209,7 @@ pub struct Settings {
     pub retention: Retention,
     pub options: Options,
     pub logging: Logging,
+    pub seed_data: SeedData,
 }
 
 impl Settings {
@@ -206,7 +224,7 @@ impl Settings {
                 if config_file_name.is_some() {
                     Err(e)
                 } else {
-                    eprintln!("Error reading config file ({:?})", e);
+                    eprintln!("Error reading config file ({e:?})");
                     eprintln!("WARNING: Default configuration settings will be used");
                     Ok(default_settings)
                 }
@@ -326,6 +344,7 @@ impl Default for Settings {
                 pubkey_whitelist: None, // Allow any address to publish
                 nip42_auth: false,      // Disable NIP-42 authentication
                 nip42_dms: false,       // Send DMs to everybody
+                lexe_pubkeys: None,     // No lexe endpoint restrictions
             },
             pay_to_relay: PayToRelay {
                 enabled: false,
@@ -362,6 +381,16 @@ impl Default for Settings {
             logging: Logging {
                 folder_path: None,
                 file_prefix: None,
+            },
+            seed_data: SeedData {
+                // Development event - pre-signed with test key
+                // DO NOT use in production! Generate your own event.
+                id: "9856192b4968ba1f597aada2291d2adaf2f785091db91504caed67d4454e022c".to_owned(),
+                pubkey: "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
+                created_at: 1700000000,
+                sig: "8b9daa3dcad3d436d32b087688b86bb18eb4c81d907a46a73be096f7caa2dc02a1e0dd8507dde56c28964af0e25fd56f07aac6acb112b8bf15c84f3a75ec11a0".to_owned(),
+                commands: vec!["get_info".to_owned()],
+                encryption_methods: vec!["nip44_v2".to_owned()],
             },
         }
     }

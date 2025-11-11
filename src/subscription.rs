@@ -262,6 +262,17 @@ impl Subscription {
     /// Is this subscription defined as a scraper query
     pub fn is_scraper(&self) -> bool {
         for f in &self.filters {
+            // Allow NIP-47 info queries (kind 13194) even with low precision
+            // These are meant to be publicly queryable for service discovery
+            let is_nip47_info = f
+                .kinds
+                .as_ref()
+                .map(|kinds| kinds.contains(&13194))
+                .unwrap_or(false);
+            if is_nip47_info {
+                continue; // Skip scraper check for NIP-47 info queries
+            }
+
             let mut precision = 0;
             if f.ids.is_some() {
                 precision += 2;
@@ -276,6 +287,31 @@ impl Subscription {
                 precision += 1;
             }
             if precision < 2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Check if this subscription has either a `e` or `p` tag, or is for NIP-47 info events.
+    pub fn is_targeted(&self) -> bool {
+        for f in &self.filters {
+            // Allow NIP-47 info events (kind 13194) without targeting
+            // These are meant to be publicly queryable for service discovery
+            let is_nip47_info = f
+                .kinds
+                .as_ref()
+                .map(|kinds| kinds.contains(&13194))
+                .unwrap_or(false);
+            if is_nip47_info {
+                return true;
+            }
+
+            let has_expected_tag = f
+                .tags
+                .as_ref()
+                .map(|t| t.iter().any(|(c, _)| c == &'e' || c == &'p'));
+            if has_expected_tag.unwrap_or(false) {
                 return true;
             }
         }
@@ -297,20 +333,20 @@ impl ReqFilter {
     fn ids_match(&self, event: &Event) -> bool {
         self.ids
             .as_ref()
-            .map_or(true, |vs| prefix_match(vs, &event.id))
+            .is_none_or(|vs| prefix_match(vs, &event.id))
     }
 
     fn authors_match(&self, event: &Event) -> bool {
         self.authors
             .as_ref()
-            .map_or(true, |vs| prefix_match(vs, &event.pubkey))
+            .is_none_or(|vs| prefix_match(vs, &event.pubkey))
     }
 
     fn delegated_authors_match(&self, event: &Event) -> bool {
         if let Some(delegated_pubkey) = &event.delegated_by {
             self.authors
                 .as_ref()
-                .map_or(true, |vs| prefix_match(vs, delegated_pubkey))
+                .is_none_or(|vs| prefix_match(vs, delegated_pubkey))
         } else {
             false
         }
@@ -334,7 +370,7 @@ impl ReqFilter {
 
     /// Check if this filter either matches, or does not care about the kind.
     fn kind_match(&self, kind: u64) -> bool {
-        self.kinds.as_ref().map_or(true, |ks| ks.contains(&kind))
+        self.kinds.as_ref().is_none_or(|ks| ks.contains(&kind))
     }
 
     /// Determine if all populated fields in this filter match the provided event.
@@ -342,8 +378,8 @@ impl ReqFilter {
     pub fn interested_in_event(&self, event: &Event) -> bool {
         //        self.id.as_ref().map(|v| v == &event.id).unwrap_or(true)
         self.ids_match(event)
-            && self.since.map_or(true, |t| event.created_at >= t)
-            && self.until.map_or(true, |t| event.created_at <= t)
+            && self.since.is_none_or(|t| event.created_at >= t)
+            && self.until.is_none_or(|t| event.created_at <= t)
             && self.kind_match(event.kind)
             && (self.authors_match(event) || self.delegated_authors_match(event))
             && self.tag_match(event)
@@ -658,7 +694,7 @@ mod tests {
         )?;
         let f = s.filters.first();
         let serialized = serde_json::to_string(&f)?;
-        let serialized_wrapped = format!(r##"["REQ", "xyz",{}]"##, serialized);
+        let serialized_wrapped = format!(r##"["REQ", "xyz",{serialized}]"##);
         let parsed: Subscription = serde_json::from_str(&serialized_wrapped)?;
         let parsed_filter = parsed.filters.first();
         if let Some(pf) = parsed_filter {
@@ -666,7 +702,7 @@ mod tests {
             assert_eq!(pf.until, Some(20));
             assert_eq!(pf.limit, Some(100));
         } else {
-            assert!(false, "filter could not be parsed");
+            panic!("filter could not be parsed");
         }
         Ok(())
     }
@@ -693,6 +729,23 @@ mod tests {
             r##"["REQ","some-id",{"#p": ["aaaa"],"kinds":[1,4]}]"##
         )?
         .is_scraper());
+        Ok(())
+    }
+
+    #[test]
+    fn is_targeted() -> Result<()> {
+        assert!(!serde_json::from_str::<Subscription>(
+            r#"["REQ","some-id",{"kinds": [1984],"since": 123,"limit":1}]"#
+        )?
+        .is_targeted());
+        assert!(serde_json::from_str::<Subscription>(
+            r##"["REQ","some-id",{"kinds": [1984]},{"kinds": [1984],"authors":["aaaa"],"#e":["foo"]}]"##
+        )?
+        .is_targeted());
+        assert!(serde_json::from_str::<Subscription>(
+            r##"["REQ","some-id",{"authors":["aaaa"],"#p":["foo"]}]"##
+        )?
+        .is_targeted());
         Ok(())
     }
 }
