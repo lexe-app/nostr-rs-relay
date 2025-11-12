@@ -1018,7 +1018,7 @@ async fn nostr_server(
                             if let Some(ref lim) = sub_lim_opt {
                                 lim.until_ready_with_jitter(jitter).await;
                             }
-                            if settings.limits.limit_scrapers && s.is_scraper() {
+                            if settings.limits.limit_scrapers && s.is_scraper() && !should_auth {
                                 info!("subscription was scraper, ignoring (cid: {}, sub: {:?})", cid, s.id);
                                 ws_stream.send(Message::Text(format!("[\"EOSE\",\"{}\"]", s.id))).await.ok();
                                 continue
